@@ -14,6 +14,10 @@ namespace strata::q4lite {
 
 namespace {
 constexpr uint64_t kDriverKeepBytes = 1ull << 30;   // free card memory the KV growth leaves alone (graphs, scratch, driver)
+// Cells mapped beyond the ones asked for.  A step at position p reaches past cell p: with --kv q4_0 (288 B per cell, two 144 B heads) a decode step at p
+// touches the first head of cell p + 1, so ensure(p + 1) left it unmapped whenever less than 144 B of the last chunk was left after cell p: "logits D2H:
+// an illegal memory access" at 21845 and 29127 cells (3 and 4 chunks), never at 14563 (160 B left).  The margin maps the next chunk a little early.
+constexpr int64_t kCellSlack = 64;
 }
 
 struct KvElastic::Impl {
@@ -22,7 +26,7 @@ struct KvElastic::Impl {
         uint64_t per_cell = 0, full = 0, extra = 0;
         int64_t total_chunks = 0, mapped = 0, init_chunks = 0;
         int64_t chunks_for(int64_t cells, uint64_t gran) const {
-            const uint64_t b = static_cast<uint64_t>(std::max<int64_t>(cells, 0)) * per_cell + extra;
+            const uint64_t b = static_cast<uint64_t>(std::max<int64_t>(cells, 0) + kCellSlack) * per_cell + extra;
             return std::min<int64_t>(total_chunks, static_cast<int64_t>((b + gran - 1) / gran));
         }
     };
@@ -49,7 +53,7 @@ bool KvElastic::init(const std::vector<Pool>& pools, int64_t init_cells, std::st
         q->per_cell = sp.per_cell;
         q->full = sp.full;
         q->extra = sp.extra;
-        q->total_chunks = static_cast<int64_t>((sp.full + sp.extra + I.gran - 1) / I.gran);
+        q->total_chunks = static_cast<int64_t>((sp.full + sp.extra + static_cast<uint64_t>(kCellSlack) * sp.per_cell + I.gran - 1) / I.gran);   // the margin at max_ctx too
         if (!q->range.reserve(static_cast<uint64_t>(q->total_chunks) * I.gran)) { err = "could not reserve a KV address range"; I.pools.clear(); return false; }
         q->init_chunks = std::max<int64_t>(1, q->chunks_for(init_cells, I.gran));
         I.pools.push_back(std::move(q));
