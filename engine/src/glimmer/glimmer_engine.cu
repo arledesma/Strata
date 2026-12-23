@@ -1688,6 +1688,8 @@ struct GlimmerEngine::Impl {
         // 4. Load target (+ optional DFlash-2 draft) weights with placement options.
         model.load(opts.target_gguf, opts.draft_gguf, opts.gpus, split_override, load_opts);
 
+        load_cvec();
+
         // 5. Validate loaded model dimensions & contracts.
         const auto& cfg = model.cfg;
         if (cfg.n_layers <= 0 ||
@@ -3723,6 +3725,61 @@ struct GlimmerEngine::Impl {
         prof_op_cat = -1;
     }
 
+    // Per-layer refusal/control directions (index = layer, null d_ptr = none), loaded before any graph capture.
+    std::vector<GpuVec> cvec_dirs;
+
+    void load_cvec() {
+        if (options.cvec_path.empty() || options.cvec_scale == 0.0f) return;
+        const int L = model.cfg.n_layers;
+        const int H = model.cfg.n_embd;
+        const int first = options.cvec_first;
+        const int last = options.cvec_last < 0 ? L - 1 : options.cvec_last;
+        if (!std::isfinite(options.cvec_scale)) throw std::runtime_error("--cvec-scale must be finite");
+        if (first < 1 || last < first || last >= L) {
+            throw std::runtime_error("--cvec-layers must lie within 1:" + std::to_string(L - 1));
+        }
+        if (!options.kv_spill_dir.empty()) {
+            throw std::runtime_error("--cvec cannot be combined with --kv-spill-dir: saved KV does not record the vector");
+        }
+        const GgufReader gm = GgufReader::open(options.cvec_path);
+        if (gm.get_str("general.architecture") != "controlvector") {
+            throw std::runtime_error("--cvec is not a control-vector GGUF: " + options.cvec_path);
+        }
+        cvec_dirs.assign(static_cast<size_t>(L), GpuVec{});
+        for (int l = first; l <= last; ++l) {
+            const std::string name = "direction." + std::to_string(l);
+            std::vector<uint8_t> raw;
+            const GgufTensorInfo* ti = nullptr;
+            gm.read_tensor_bytes(name, raw, &ti);
+            if (ti->qtype != 0 || raw.size() != static_cast<size_t>(H) * sizeof(float)) {
+                throw std::runtime_error("--cvec " + name + " must be F32 with " + std::to_string(H) + " elements");
+            }
+            const float* v = reinterpret_cast<const float*>(raw.data());
+            double sq = 0.0;
+            for (int i = 0; i < H; ++i) sq += static_cast<double>(v[i]) * v[i];
+            if (!(std::fabs(sq - 1.0) < 1e-3)) throw std::runtime_error("--cvec " + name + " is not a unit vector");
+            const int dev = (model.num_gpus == 2 && l >= model.split_layer) ? 1 : 0;
+            cvec_dirs[static_cast<size_t>(l)] = model.load_vec(gm, name, dev);
+        }
+        std::fprintf(stderr, "[glimmer] control vector: projecting layers %d:%d, scale %.3f (%s)\n",
+                     first, last, options.cvec_scale, options.cvec_path.c_str());
+    }
+
+    // Project the layer's direction out of `res`, then re-emit the next norm (the fused kernel's was pre-projection).
+    void apply_cvec(DeviceWorkspace& w, int l, int T, const float* next_w, bool emit_next_q8) {
+        if (cvec_dirs.empty() || cvec_dirs[static_cast<size_t>(l)].d_ptr == nullptr) return;
+        const auto& cfg = model.cfg;
+        kernels::launch_project_direction(w.res, cvec_dirs[static_cast<size_t>(l)].d_ptr, options.cvec_scale,
+                                          T, cfg.n_embd, w.stream);
+        if (emit_next_q8) {
+            kernels::launch_rmsnorm_q8_1(w.res, next_w, w.x_norm,
+                                         reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
+                                         T, cfg.n_embd, cfg.rms_eps, w.stream);
+        } else {
+            kernels::launch_rmsnorm(w.res, next_w, w.x_norm, T, cfg.n_embd, cfg.rms_eps, w.stream);
+        }
+    }
+
     void run_ffn_and_post_norm(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
                                int T, const float* next_w, bool is_batched_decode,
                                bool emit_next_q8 = false) {
@@ -3745,6 +3802,7 @@ struct GlimmerEngine::Impl {
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
+            apply_cvec(w, l, T, next_w, emit_next_q8);
             return;
         }
 
@@ -3861,6 +3919,7 @@ struct GlimmerEngine::Impl {
             w.q8_1_valid = false;
             w.x_f16_fmt = ActBufFormat::Invalid;
         }
+        apply_cvec(w, l, T, next_w, emit_next_q8);
         GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_cpu_y_consumed[slot].get(), w.stream));
         w.slot_y_consumed_pending[slot] = true;
     }

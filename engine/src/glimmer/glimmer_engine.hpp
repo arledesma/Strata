@@ -86,6 +86,10 @@ struct GlimmerEngineOptions {
     std::string image_cache_dir;
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
+    std::string cvec_path;                  // Control-vector GGUF (direction.N, F32): projected out of the residual after layer N
+    float cvec_scale = 1.0f;                // 0 = off, 1 = full projection
+    int cvec_first = 1;                     // Inclusive layer range; layer 0 never has a direction
+    int cvec_last = -1;                     // -1 = last layer
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
 };
 

@@ -8108,6 +8108,31 @@ __global__ void __launch_bounds__(512) k_residual_rmsnorm_q8_1(
     }
 }
 
+// Directional ablation of the residual stream (--cvec): h <- h - s * (h . v) * v, one unit vector v per layer.
+// Grid: (T), Block: 512. Runs after the post-FFN residual add; the caller re-emits the next norm from `res`.
+__global__ void __launch_bounds__(512) k_project_direction(
+    float* __restrict__ res, const float* __restrict__ dir, float scale, int n_embd) {
+    const int tid = static_cast<int>(threadIdx.x);
+    float* rr = res + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(n_embd);
+    __shared__ float warp_sum[16];
+    float dot = 0.0f;
+    for (int c = tid; c < n_embd; c += 512) dot = fmaf(rr[c], __ldg(dir + c), dot);
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
+    if ((tid & 31) == 0) warp_sum[tid >> 5] = dot;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) tot += warp_sum[i];
+    const float f = -scale * tot;
+    for (int c = tid; c < n_embd; c += 512) rr[c] = fmaf(f, __ldg(dir + c), rr[c]);
+}
+
+inline void launch_project_direction(float* res, const float* dir, float scale, int T, int n_embd, cudaStream_t s) {
+    if (T <= 0 || n_embd <= 0) return;
+    k_project_direction<<<T, 512, 0, s>>>(res, dir, scale, n_embd);
+}
+
 inline void launch_rmsnorm_q8_1(
     const float* x, const float* w,
     float* out_norm, Q81BlockRaw* out_q8_1,

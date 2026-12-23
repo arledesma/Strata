@@ -1879,6 +1879,37 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
         CHECK_TRUE(max_res_err < 1e-5 && max_on_err < 1e-5, "k_residual_rmsnorm_vec error too large");
     }
 
+    // 6a'. k_project_direction (--cvec): h - s * (h . v) * v vs FP64, and h . v == 0 at full scale.
+    for (int T : {1, 16, 40}) {
+        for (float scale : {1.0f, 0.5f}) {
+            constexpr int H = 6656;
+            std::vector<float> h_res(static_cast<size_t>(T) * H), h_dir(H);
+            for (float& v : h_res) v = rng.uniform(-4.0f, 4.0f);
+            double n2 = 0.0;
+            for (float& v : h_dir) { v = rng.uniform(-1.0f, 1.0f); n2 += static_cast<double>(v) * v; }
+            for (float& v : h_dir) v = static_cast<float>(v / std::sqrt(n2));
+            DeviceBuf<float> d_res(h_res.size()), d_dir(H);
+            d_res.upload(h_res); d_dir.upload(h_dir);
+            kern::launch_project_direction(d_res.ptr, d_dir.ptr, scale, T, H, nullptr);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got = d_res.download();
+            check_all_finite(got, "k_project_direction");
+            double max_err = 0.0, max_dot = 0.0;
+            for (int t = 0; t < T; ++t) {
+                double dot = 0.0, left = 0.0;
+                for (int i = 0; i < H; ++i) dot += static_cast<double>(h_res[t * H + i]) * h_dir[i];
+                for (int i = 0; i < H; ++i) {
+                    const double ref = h_res[t * H + i] - static_cast<double>(scale) * dot * h_dir[i];
+                    max_err = std::max(max_err, std::fabs(got[t * H + i] - ref));
+                    left += static_cast<double>(got[t * H + i]) * h_dir[i];
+                }
+                max_dot = std::max(max_dot, std::fabs(left - (1.0 - scale) * dot));
+            }
+            CHECK_TRUE(max_err < 1e-5 && max_dot < 1e-3, "k_project_direction error too large");
+        }
+    }
+
     // 6b. k_quantize_q8_1 exact check (including zero block and clamped > 65504 block).
     {
         constexpr int n_blocks = 8;
