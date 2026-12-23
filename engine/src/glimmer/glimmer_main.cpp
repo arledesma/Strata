@@ -106,6 +106,11 @@ private:
         std::string line;
         while (std::getline(std::cin, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            // The server's hint that a shorter request waits (BYIELD <slot>). This engine never gives a prompt read up,
+            // which the server allows for. It must not be answered: an ERR here is read as the reply to whichever
+            // request is on the control lines next, and the answers then go to the wrong clients (#10851). Dropped
+            // before the queue, so a STOP behind it is still seen by poll_control.
+            if (line.rfind("BYIELD", 0) == 0) continue;
             const bool is_quit = (line == "QUIT");
             {
                 std::lock_guard<std::mutex> lk(m_);
